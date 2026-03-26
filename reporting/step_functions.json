@@ -1,0 +1,156 @@
+{
+  "Comment": "Cloud Analytics reporting pipeline. Triggered by Lambda ingestion on each S3 batch. Runs Glue ETL, invokes SageMaker inference on rolling features, writes results to DynamoDB, and sends SES report email.",
+  "StartAt": "ValidateInput",
+  "States": {
+    "ValidateInput": {
+      "Type": "Pass",
+      "Parameters": {
+        "trigger_source.$": "$.trigger_source",
+        "triggered_at.$": "$.triggered_at",
+        "run_id.$": "States.UUID()"
+      },
+      "Next": "RunGlueETL"
+    },
+
+    "RunGlueETL": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${GlueJobName}",
+        "Arguments": {
+          "--trigger_source.$": "$.trigger_source",
+          "--run_id.$": "$.run_id"
+        }
+      },
+      "ResultPath": "$.glue_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "RunSageMakerInference"
+    },
+
+    "RunSageMakerInference": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${InferenceLambdaArn}",
+        "Payload": {
+          "run_id.$": "$.run_id",
+          "trigger_source.$": "$.trigger_source"
+        }
+      },
+      "ResultPath": "$.inference_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException"],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 3,
+          "BackoffRate": 1.5
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Next": "WriteResultsToDynamoDB"
+    },
+
+    "WriteResultsToDynamoDB": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${DynamoDBTable}",
+        "Item": {
+          "PK": {
+            "S.$": "States.Format('RUN#{}', $.run_id)"
+          },
+          "SK": {
+            "S.$": "States.Format('TS#{}', $.triggered_at)"
+          },
+          "run_id": { "S.$": "$.run_id" },
+          "trigger_source": { "S.$": "$.trigger_source" },
+          "triggered_at": { "S.$": "$.triggered_at" },
+          "status": { "S": "COMPLETED" },
+          "anomaly_count": { "N.$": "States.JsonToString($.inference_result.Payload.anomaly_count)" }
+        }
+      },
+      "ResultPath": "$.dynamo_result",
+      "Next": "CheckAnomalyThreshold"
+    },
+
+    "CheckAnomalyThreshold": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.inference_result.Payload.anomaly_rate_pct",
+          "NumericGreaterThan": 10.0,
+          "Next": "SendAlertEmail"
+        }
+      ],
+      "Default": "SendSummaryEmail"
+    },
+
+    "SendAlertEmail": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertSNSTopicArn}",
+        "Subject": "ALERT: Anomaly rate exceeded threshold",
+        "Message.$": "States.Format('Run {} detected anomaly rate of {}%. Review dashboard immediately.', $.run_id, $.inference_result.Payload.anomaly_rate_pct)"
+      },
+      "Next": "SendSummaryEmail"
+    },
+
+    "SendSummaryEmail": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ReportLambdaArn}",
+        "Payload": {
+          "run_id.$": "$.run_id",
+          "triggered_at.$": "$.triggered_at",
+          "anomaly_count.$": "$.inference_result.Payload.anomaly_count",
+          "anomaly_rate_pct.$": "$.inference_result.Payload.anomaly_rate_pct"
+        }
+      },
+      "ResultPath": "$.report_result",
+      "Next": "PipelineSuccess"
+    },
+
+    "PipelineSuccess": {
+      "Type": "Succeed"
+    },
+
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${AlertSNSTopicArn}",
+        "Subject": "FAILURE: Analytics pipeline failed",
+        "Message.$": "States.Format('Pipeline run failed. Error: {}', $.error.Cause)"
+      },
+      "Next": "PipelineFailed"
+    },
+
+    "PipelineFailed": {
+      "Type": "Fail",
+      "Error": "PipelineError",
+      "Cause": "Analytics pipeline encountered an unrecoverable error"
+    }
+  }
+}
